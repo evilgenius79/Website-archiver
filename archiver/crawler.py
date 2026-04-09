@@ -1,6 +1,7 @@
 """Direct website crawler — downloads a live website for local browsing."""
 
 import os
+import re
 import time
 import logging
 from urllib.parse import urlparse, urljoin
@@ -11,7 +12,7 @@ from bs4 import BeautifulSoup
 
 from .utils import (
     url_to_filepath, rewrite_links, rewrite_css_urls,
-    get_domain, normalize_url
+    get_domain, normalize_url, is_private_ip
 )
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,16 @@ class SiteCrawler:
 
     def crawl(self):
         """Run the crawl. Returns a summary dict."""
+        # SSRF check: verify the target doesn't resolve to a private IP
+        if is_private_ip(self.domain):
+            return {
+                'downloaded': 0,
+                'errors': 1,
+                'error_details': [{'url': self.start_url,
+                                   'error': 'Target resolves to a private/internal IP'}],
+                'cancelled': False,
+            }
+
         self.queue.append(self.start_url)
         self.visited.add(normalize_url(self.start_url))
 
@@ -132,14 +143,12 @@ class SiteCrawler:
 
         # Inline style url() references
         for tag in soup.find_all(style=True):
-            import re
             for match in re.finditer(r'url\(([^)]+)\)', tag['style']):
                 url_val = match.group(1).strip('\'"')
                 self._maybe_queue(url_val, base_url)
 
     def _extract_css_urls(self, css, base_url):
         """Extract and queue url() references from CSS."""
-        import re
         for match in re.finditer(r'url\(([^)]+)\)', css):
             url_val = match.group(1).strip('\'"')
             if not url_val.startswith('data:'):

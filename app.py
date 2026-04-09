@@ -1,6 +1,7 @@
 """Website Archiver — Flask application with web UI and local browsing server."""
 
 import os
+import re
 import shutil
 import threading
 import logging
@@ -16,7 +17,7 @@ from archiver.models import (
     init_db, create_job, update_job, get_job, get_all_jobs,
     create_archive, get_all_archives, delete_archive
 )
-from archiver.utils import get_domain
+from archiver.utils import get_domain, validate_url, MAX_PAGES_LIMIT
 
 app = Flask(__name__)
 
@@ -62,13 +63,28 @@ def api_create_job():
     data = request.get_json()
     url = data.get('url', '').strip()
     source = data.get('source', 'live')  # 'live' or 'wayback'
-    max_pages = int(data.get('max_pages', 500))
     timestamp = data.get('timestamp')  # optional Wayback timestamp
 
-    if not url:
-        return jsonify({'error': 'URL is required'}), 400
     if source not in ('live', 'wayback'):
         return jsonify({'error': 'source must be "live" or "wayback"'}), 400
+
+    # Validate and sanitize URL (blocks SSRF against internal networks)
+    url, err = validate_url(url)
+    if err:
+        return jsonify({'error': err}), 400
+
+    # Clamp max_pages to prevent resource exhaustion
+    try:
+        max_pages = min(int(data.get('max_pages', 500)), MAX_PAGES_LIMIT)
+    except (TypeError, ValueError):
+        max_pages = 500
+    max_pages = max(1, max_pages)
+
+    # Validate timestamp format if provided
+    if timestamp:
+        timestamp = timestamp.strip()
+        if not re.match(r'^\d{4,14}$', timestamp):
+            return jsonify({'error': 'Timestamp must be digits (YYYYMMDD format)'}), 400
 
     job_id = create_job(url, source, max_pages, timestamp)
 
@@ -117,8 +133,10 @@ def api_wayback_check():
     """Check archive.org for available snapshots of a URL."""
     data = request.get_json()
     url = data.get('url', '').strip()
-    if not url:
-        return jsonify({'error': 'URL is required'}), 400
+
+    url, err = validate_url(url)
+    if err:
+        return jsonify({'error': err}), 400
 
     try:
         dl = WaybackDownloader(url, '', max_pages=0)
@@ -145,11 +163,21 @@ def browse_archive(archive_id, filepath='index.html'):
     if not os.path.isdir(site_dir):
         abort(404)
 
+    # Resolve the real path to prevent directory traversal attacks
+    real_site_dir = os.path.realpath(site_dir)
+    full_path = os.path.realpath(os.path.join(site_dir, filepath))
+
+    # SECURITY: ensure the resolved path is within the archive directory
+    if not full_path.startswith(real_site_dir + os.sep) and full_path != real_site_dir:
+        abort(403)
+
     # If filepath is a directory, try index.html inside it
-    full_path = os.path.join(site_dir, filepath)
     if os.path.isdir(full_path):
-        filepath = os.path.join(filepath, 'index.html')
-        full_path = os.path.join(site_dir, filepath)
+        full_path = os.path.join(full_path, 'index.html')
+
+    # Re-check after potential index.html append
+    if not full_path.startswith(real_site_dir + os.sep):
+        abort(403)
 
     if not os.path.isfile(full_path):
         abort(404)
@@ -232,4 +260,13 @@ def _run_job(job_id):
 init_db()
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    import argparse
+    parser = argparse.ArgumentParser(description='Website Archiver')
+    parser.add_argument('--host', default='127.0.0.1',
+                        help='Host to bind to (default: 127.0.0.1)')
+    parser.add_argument('--port', type=int, default=5000,
+                        help='Port to listen on (default: 5000)')
+    parser.add_argument('--debug', action='store_true',
+                        help='Enable debug mode (do not use in production)')
+    args = parser.parse_args()
+    app.run(host=args.host, port=args.port, debug=args.debug)

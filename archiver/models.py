@@ -65,8 +65,18 @@ def create_job(url, source, max_pages=500, timestamp=None):
     return job_id
 
 
+_ALLOWED_JOB_COLUMNS = frozenset({
+    'status', 'output_dir', 'downloaded', 'total', 'current_url',
+    'error_count', 'error_details', 'finished_at',
+})
+
+
 def update_job(job_id, **kwargs):
     conn = get_db()
+    # Whitelist column names to prevent SQL injection via key names
+    for key in kwargs:
+        if key not in _ALLOWED_JOB_COLUMNS:
+            raise ValueError(f"Invalid column name: {key}")
     sets = ', '.join(f'{k} = ?' for k in kwargs)
     vals = list(kwargs.values()) + [job_id]
     conn.execute(f'UPDATE jobs SET {sets} WHERE id = ?', vals)
